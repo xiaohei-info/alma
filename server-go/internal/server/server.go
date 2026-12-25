@@ -2764,6 +2764,7 @@ func (s *Server) Run(ctx context.Context) error {
 	s.bootPending.Store(true)
 	s.migrateSchema(ctx)
 	s.lazyBoot(ctx) // G19: start Node now only when this launch needs it
+	s.recoverLanes(ctx, s.DB())
 	s.bootPending.Store(false)
 	s.parkerStart(ctx)  // G245: an unused Node is parked again
 	s.herdrGoStart(ctx) // G136

@@ -18,6 +18,9 @@ package server
 // turn StartTurn could not make, is handed back the same way: written to
 // the file, and Node is woken.
 //
+// A room member's lane is neither's: its room wakes the member again
+// (recoverLanes), on any launch.
+//
 // Kill switch ALMA_NODE_RECOVERY=1 (a launch with one starts Node).
 
 import (
@@ -39,7 +42,6 @@ import (
 // Node's windows (startupRecovery.ts) and resumeInterruptedTasks' delay.
 const (
 	stuckGenerationWindow = 2 * time.Hour
-	recoveryDelay         = 10 * time.Second
 	// Crash-loop circuit breaker (Discord: radishzz, zvc): stop auto-resuming
 	// a thread after this many recovery injections inside recoveryLoopWindow
 	// with no real user message in between.
@@ -47,6 +49,8 @@ const (
 	recoveryMaxAttempts = 2
 	recoveryLoopScan    = 12
 )
+
+var recoveryDelay = 10 * time.Second // a var so tests can shorten it
 
 // recoveryInGo is whether Go takes the startup recovery of an idle launch.
 func (s *Server) recoveryInGo() bool {
@@ -110,7 +114,7 @@ func (s *Server) recoveryIdle(ctx context.Context, db *sql.DB) {
 	if !s.recoveryInGo() || s.Bridge == nil {
 		return
 	}
-	list, err := recoveryThreads(ctx, db, s.bootResets, time.Now())
+	list, _, err := s.recoveryPick(ctx, db)
 	if err != nil {
 		log.Printf("[StartupRecovery] threads to resume: %v; Node's pass reads them", err)
 		// G445: a fixed phrase says which read failed
@@ -135,6 +139,53 @@ func (s *Server) recoveryIdle(ctx context.Context, db *sql.DB) {
 		case <-time.After(recoveryDelay):
 		}
 		recoverAll(context.WithoutCancel(ctx), s.recov.take(path), path, d)
+	}()
+}
+
+// recoveryPick is recoveryThreads with the room lanes apart.
+func (s *Server) recoveryPick(ctx context.Context, db *sql.DB) (chats, lanes []recoverThread, err error) {
+	list, err := recoveryThreads(ctx, db, s.bootResets, time.Now())
+	for _, t := range list {
+		if s.lanes.Has(t.id) {
+			lanes = append(lanes, t)
+		} else {
+			chats = append(chats, t)
+		}
+	}
+	return chats, lanes, err
+}
+
+// recoverLanes has the rooms wake the members whose turn the last quit cut
+// off. Resumed as a chat, a lane's reply had no run waiting for it: it
+// stayed in the lane, never in the room.
+func (s *Server) recoverLanes(ctx context.Context, db *sql.DB) {
+	if db == nil || s.Bots == nil || s.Threads == nil {
+		return
+	}
+	_, lanes, err := s.recoveryPick(ctx, db)
+	if err != nil {
+		log.Printf("[StartupRecovery] room lanes to wake: %v", err)
+		return
+	}
+	if len(lanes) == 0 {
+		return
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(recoveryDelay):
+		}
+		// With Node up, a turn needs its bridge.
+		if !s.Threads.LocalOpen() && s.Threads.Channel.WaitUpstream(ctx) != nil {
+			return
+		}
+		for _, t := range lanes {
+			if b, room := s.resolveTurnBot(ctx, t.id, "", ""); b != nil && room != "" {
+				log.Printf("[StartupRecovery] thread %s (%q): its room wakes it", t.id, t.title)
+				s.Bots.WakeInterrupted(room, b.ID)
+			}
+		}
 	}()
 }
 

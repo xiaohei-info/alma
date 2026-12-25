@@ -37,9 +37,11 @@ export function shouldResumeAfterRestart(args: {
     updatedAtMs: number;
     nowMs: number;
     lastMessage: { role?: string; parts?: Part[] } | null | undefined;
+    /** A bot room member's lane: its room wakes the member again (Go's recoverLanes), and posts the reply. */
+    roomLane?: boolean;
 }): boolean {
-    const { wasGenerating, updatedAtMs, nowMs, lastMessage } = args;
-    if (!lastMessage) return false;
+    const { wasGenerating, updatedAtMs, nowMs, lastMessage, roomLane } = args;
+    if (!lastMessage || roomLane) return false;
     const age = nowMs - updatedAtMs;
     if (wasGenerating && age <= STUCK_GENERATION_WINDOW_MS && (lastMessage.role === 'assistant' || lastMessage.role === 'user')) return true;
     if (age > INTERRUPTED_TOOL_WINDOW_MS) return false;

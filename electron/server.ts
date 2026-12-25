@@ -37339,7 +37339,7 @@ ${memoryList}`;
                 // (every large JSON row) for this check froze startup on big DBs.
                 const lastMsg = databaseService.getLastMessageByThreadId(thread.id);
                 const msg = lastMsg ? (typeof lastMsg.message === 'string' ? JSON.parse(lastMsg.message) : lastMsg.message) : null;
-                if (shouldResumeAfterRestart({ wasGenerating, updatedAtMs, nowMs, lastMessage: msg }) && !threadsToResume.some(t => t.id === thread.id)) {
+                if (shouldResumeAfterRestart({ wasGenerating, updatedAtMs, nowMs, lastMessage: msg, roomLane: isBotLaneThread(thread) }) && !threadsToResume.some(t => t.id === thread.id)) {
                     const recentAttempts = countRecentRecoveryAttempts(databaseService.getRecentMessagesByThreadId(thread.id, RECOVERY_LOOP_SCAN), nowMs);
                     if (recentAttempts >= RECOVERY_MAX_ATTEMPTS) {
                         console.warn(

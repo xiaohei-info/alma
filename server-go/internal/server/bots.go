@@ -1037,6 +1037,11 @@ func (h *serverBotHost) StartBotTurn(ctx context.Context, opts bots.StartBotTurn
 	if opts.EphemeralContext != "" {
 		data.Set("ephemeralContext", opts.EphemeralContext)
 	}
+	if opts.Recovery {
+		meta := jsonx.NewObject()
+		meta.Set("isRecoveryInjected", true)
+		data.Set("userMessageMetadata", meta)
+	}
 	frame := jsonx.NewObject()
 	frame.Set("type", "generate_response")
 	frame.Set("data", data)

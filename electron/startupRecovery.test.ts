@@ -49,6 +49,11 @@ describe('shouldResumeAfterRestart', () => {
         expect(shouldResumeAfterRestart({ wasGenerating: true, updatedAtMs: now - 3 * 60 * min, nowMs: now, lastMessage: finished })).toBe(false);
         expect(shouldResumeAfterRestart({ wasGenerating: true, updatedAtMs: now - min, nowMs: now, lastMessage: null })).toBe(false);
     });
+
+    it("leaves a bot room member's lane to its room", () => {
+        const lastMessage = { role: 'assistant', parts: [cutTool] };
+        expect(shouldResumeAfterRestart({ wasGenerating: true, updatedAtMs: now - min, nowMs: now, lastMessage, roomLane: true })).toBe(false);
+    });
 });
 
 describe('a quit mid-turn (update relaunch)', () => {

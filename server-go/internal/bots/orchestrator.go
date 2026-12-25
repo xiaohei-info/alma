@@ -101,6 +101,9 @@ type StartBotTurnOpts struct {
 	// shown the room's new messages this way); else the turn continues the
 	// thread as it stands.
 	UserText string
+	// Recovery marks a turn that takes up one a restart cut off, for the
+	// startup recovery's crash-loop guard to count.
+	Recovery bool
 }
 
 // DispatchGoalTaskInput requests a background run for one goal task.

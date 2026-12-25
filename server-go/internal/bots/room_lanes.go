@@ -238,10 +238,12 @@ type roomRunner struct {
 	// fresh: the lane has not been shown this room's messages since this
 	// server started (or it was just made), so its next run is shown the
 	// recent history instead of only what is new.
-	fresh   bool
-	busy    bool
-	pending bool
-	timer   *time.Timer
+	fresh bool
+	// recovered: woken for the turn a restart cut off (WakeInterrupted).
+	recovered bool
+	busy      bool
+	pending   bool
+	timer     *time.Timer
 	// seen is the newest room message (RoomLine.Seq) this bot's thinking
 	// was shown. Triage is only a probe and does not move it.
 	seen int64
@@ -577,6 +579,20 @@ func (o *Orchestrator) wakeRunner(roomID, botID string) {
 	o.syncRoomGenerating(roomID)
 }
 
+// WakeInterrupted wakes the member whose turn a restart cut off: it reads
+// the room again and answers, or not, as after any wake. One woken since the
+// restart already has.
+func (o *Orchestrator) WakeInterrupted(roomID, botID string) {
+	o.mu.Lock()
+	if o.roomStateLocked(roomID).runners[botID] != nil {
+		o.mu.Unlock()
+		return
+	}
+	o.runnerLocked(roomID, botID).recovered = true
+	o.mu.Unlock()
+	o.wakeRunner(roomID, botID)
+}
+
 // runRunner runs a bot's turns until no wake is left over.
 func (o *Orchestrator) runRunner(roomID, botID string) {
 	o.mu.Lock()
@@ -751,6 +767,8 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 		return
 	}
 	st := o.roomStateLocked(r.room)
+	recovered := r.recovered
+	r.recovered = false
 	seen := r.seen
 	directed := maps2Clone(st.directed)
 	humanAt := st.humanAt
@@ -831,6 +849,9 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 	if delta == "" {
 		return
 	}
+	if recovered {
+		delta += roomRecoveredNote
+	}
 	o.mu.Lock()
 	prevSeen := r.seen
 	r.seen = max(r.seen, newest)
@@ -854,7 +875,7 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 	o.setInCall(r, true)
 	out := o.laneTurn(ctx, host, StartBotTurnOpts{
 		ThreadID: lane, Model: turnModel, BotID: bot.ID, RoomThreadID: r.room,
-		Source: "bot-room", EphemeralContext: eph, UserText: delta,
+		Source: "bot-room", EphemeralContext: eph, UserText: delta, Recovery: recovered,
 	})
 	o.setInCall(r, false)
 	// Every turn is paid for, posted or not (held, dropped, silent, failed),
@@ -1600,6 +1621,10 @@ func roomUnreadSince(log []RoomLine, botID string, seen int64) []RoomLine {
 	}
 	return out
 }
+
+// roomRecoveredNote ends the message of a turn that takes up one a restart
+// cut off.
+const roomRecoveredNote = "\n\n[The app restarted in the middle of your last turn, so its reply was never posted. Check the results of any interrupted tool call before you run it again: it may have partly completed.]"
 
 // roomDelta is the lane's new user message: the room's messages since
 // seen (its own left out, they are already in the lane), or the recent
