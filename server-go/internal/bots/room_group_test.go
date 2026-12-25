@@ -22,6 +22,8 @@ func fastRoomTiming(t *testing.T, o *Orchestrator) {
 	roomHeldBackoff, roomSpokenYield, roomSpokenYieldJitter = time.Millisecond, 2*time.Millisecond, 2*time.Millisecond
 	roomSpokenYieldStep, roomSpokenYieldMax, roomSpokenDeferPoll = time.Millisecond, 8*time.Millisecond, time.Millisecond
 	roomSpokenYieldLimit = time.Second
+	br, bm := roomBusyRetry, roomBusyRetryMax
+	roomBusyRetry, roomBusyRetryMax = 5*time.Millisecond, 20*time.Millisecond
 	t.Cleanup(func() {
 		// The bots still running read these: stop them and wait until they
 		// are gone before putting the timing back.
@@ -40,6 +42,7 @@ func fastRoomTiming(t *testing.T, o *Orchestrator) {
 		roomWakeDebounce, roomLaneBusyWait, roomPreemptWait, roomTriageTimeout, roomRouteTimeout = d, bw, pw, tt, rt
 		roomHeldBackoff, roomSpokenYield, roomSpokenYieldJitter, roomSpokenYieldStep, roomSpokenYieldMax, roomSpokenDeferPoll = hb, sy, sj, ss, sm, sp
 		roomSpokenYieldLimit = sl
+		roomBusyRetry, roomBusyRetryMax = br, bm
 	})
 	o.pacer = newAdaptivePacer(time.Millisecond, 8*time.Millisecond)
 }
@@ -1166,6 +1169,8 @@ func TestRoomErrorClass(t *testing.T) {
 		"Invalid API key":             "operator",
 		"credit balance is too low":   "operator",
 		"connection reset by peer":    "",
+		"thread th_1 is busy":         "busy",
+		"the server is busy":          "",
 	} {
 		if got := roomErrorClass(msg); got != want {
 			t.Fatalf("roomErrorClass(%q) = %q, want %q", msg, got, want)

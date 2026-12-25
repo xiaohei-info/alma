@@ -61,6 +61,8 @@ const (
 	roomDeltaMaxLines = 40
 	// roomHeldShown bounds the newer messages a HELD reply lists.
 	roomHeldShown = 8
+	// roomBusyTries bounds the retries on a busy lane (about five minutes).
+	roomBusyTries = 8
 )
 
 var (
@@ -70,6 +72,10 @@ var (
 	roomLaneTurnTimeout = 10 * time.Minute
 	// roomLaneBusyWait is how long a run waits for its lane to free up.
 	roomLaneBusyWait = 5 * time.Second
+	// roomBusyRetry is how long after that a run tries its busy lane again;
+	// it doubles with each try, up to roomBusyRetryMax.
+	roomBusyRetry    = 5 * time.Second
+	roomBusyRetryMax = time.Minute
 	// roomRateLimitBackoff and roomOperatorFixBackoff are how long a bot
 	// sits out after a rate limit, or an error only the owner can fix.
 	roomRateLimitBackoff   = 60 * time.Second
@@ -133,13 +139,17 @@ func roomYieldDelay() time.Duration {
 var (
 	roomRateLimitRE   = regexp.MustCompile(`(?i)\b(429|503)\b|too many requests|rate.?limit|\bquota\b|resource_exhausted|usage limit|session limit|overloaded|insufficient_quota|service (temporarily )?unavailable`)
 	roomOperatorFixRE = regexp.MustCompile(`(?i)not logged in|please run /login|credit balance is too low|insufficient (credit|quota)|invalid api key|unauthorized`)
+	roomBusyRE        = regexp.MustCompile(`^thread \S+ is busy$`)
 	roomRouteRE       = regexp.MustCompile(`"responseMode"\s*:\s*"(me|each|one-of-us)"`)
 )
 
-// roomErrorClass is "operator" (only the owner can fix it), "rate" (a rate
+// roomErrorClass is "busy" (an earlier turn still holds the lane, nothing
+// was started), "operator" (only the owner can fix it), "rate" (a rate
 // limit: back off quietly) or "" (transient).
 func roomErrorClass(msg string) string {
 	switch {
+	case roomBusyRE.MatchString(msg):
+		return "busy"
 	case roomOperatorFixRE.MatchString(msg):
 		return "operator"
 	case roomRateLimitRE.MatchString(msg):
@@ -258,6 +268,7 @@ type roomRunner struct {
 	cancel     context.CancelFunc
 	cooldown   time.Time
 	retry      *time.Timer
+	busyTries  int // retries on a busy lane so far
 	noticeAt   time.Time
 	budgetDay  string
 }
@@ -659,6 +670,8 @@ func (o *Orchestrator) cancelRoomLanes(roomID string) int {
 			r.timer.Stop()
 			r.timer = nil
 		}
+		r.stopRetryLocked()
+		r.busyTries = 0
 		r.pending = false
 		r.yieldSince = time.Time{}
 		r.held = 0
@@ -685,9 +698,7 @@ func (o *Orchestrator) dropRoomLanes(ctx context.Context, roomID, botID string) 
 			if r.timer != nil {
 				r.timer.Stop()
 			}
-			if r.retry != nil {
-				r.retry.Stop()
-			}
+			r.stopRetryLocked()
 			if r.cancel != nil {
 				r.cancel()
 			}
@@ -736,17 +747,10 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 	}
 	o.mu.Lock()
 	r.slug = bot.Slug
+	r.stopRetryLocked() // this run is it
 	if wait := time.Until(r.cooldown); wait > 0 {
 		// Backing off after a rate limit: try again when it is over.
-		if r.retry == nil {
-			roomID, botID := r.room, r.botID
-			r.retry = time.AfterFunc(wait, func() {
-				o.mu.Lock()
-				r.retry = nil
-				o.mu.Unlock()
-				o.wakeRunner(roomID, botID)
-			})
-		}
+		o.wakeRunnerAtLocked(r, wait)
 		o.mu.Unlock()
 		return
 	}
@@ -863,6 +867,11 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 	for {
 		o.recordLaneSpend(ctx, host, room, bot, out)
 		if out.cancelled || ctx.Err() != nil {
+			if out.unsent {
+				o.mu.Lock()
+				r.seen = prevSeen
+				o.mu.Unlock()
+			}
 			stdlog.Printf("[Room] %s in %s: stopped", bot.Slug, r.room)
 			return
 		}
@@ -871,6 +880,9 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 			return
 		}
 		o.pacer.onOk()
+		o.mu.Lock()
+		r.busyTries = 0
+		o.mu.Unlock()
 		if err := o.roomDeferDraft(ctx, r, bot, out.text, slot.release); err != nil {
 			stdlog.Printf("[Room] %s in %s: stopped", bot.Slug, r.room)
 			return
@@ -1138,16 +1150,21 @@ type laneOutcome struct {
 	msgID     string
 	err       string
 	cancelled bool
+	unsent    bool // cancelled before the turn started: the bot was shown nothing
 	data      *jsonx.Object
 }
 
 // laneTurn runs one turn in a lane and waits for it to end.
 func (o *Orchestrator) laneTurn(ctx context.Context, host RoomHost, opts StartBotTurnOpts) laneOutcome {
-	ch := make(chan laneDone, 1)
-	o.mu.Lock()
-	o.laneInitLocked()
-	o.laneWaits[opts.ThreadID] = ch
-	o.mu.Unlock()
+	var ch chan laneDone
+	wait := func() {
+		ch = make(chan laneDone, 1)
+		o.mu.Lock()
+		o.laneInitLocked()
+		o.laneWaits[opts.ThreadID] = ch
+		o.mu.Unlock()
+	}
+	wait()
 	unwait := func() {
 		o.mu.Lock()
 		if o.laneWaits[opts.ThreadID] == ch {
@@ -1163,18 +1180,25 @@ func (o *Orchestrator) laneTurn(ctx context.Context, host RoomHost, opts StartBo
 		}
 		if ctx.Err() != nil {
 			unwait()
-			return laneOutcome{cancelled: true}
+			return laneOutcome{cancelled: true, unsent: true}
 		}
 		if !strings.Contains(err.Error(), "busy") || time.Now().After(deadline) {
 			unwait()
 			return laneOutcome{err: err.Error()}
 		}
-		select {
-		case <-ctx.Done():
-			unwait()
-			return laneOutcome{cancelled: true}
-		case <-time.After(200 * time.Millisecond):
+		// An earlier turn holds the lane, and its end frame may trail the
+		// lane's release: start a poll after it is free, waiting anew, so
+		// that frame is not taken for this turn's end.
+		for free := false; !free && time.Now().Before(deadline); {
+			free = !host.IsGenerating(opts.ThreadID)
+			select {
+			case <-ctx.Done():
+				unwait()
+				return laneOutcome{cancelled: true, unsent: true}
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
+		wait()
 	}
 	timeout := time.NewTimer(roomLaneTurnTimeout)
 	defer timeout.Stop()
@@ -1267,17 +1291,31 @@ func turnCost(ctx context.Context, host RoomHost, data *jsonx.Object) float64 {
 }
 
 // laneFailed handles a failed bot turn. A rate limit backs off quietly and
-// keeps the unread for the next try; an error only the owner can fix posts
+// keeps the unread for the next try; a busy lane is tried again too, and the
+// room is told when the tries run out; an error only the owner can fix posts
 // one short notice per backoff; anything else is logged.
 func (o *Orchestrator) laneFailed(ctx context.Context, host RoomHost, r *roomRunner, room *BotRoomSummary, bot *BotProfile, msg string, prevSeen int64) {
 	class := roomErrorClass(msg)
 	o.mu.Lock()
 	r.seen = prevSeen
+	if ctx.Err() != nil {
+		o.mu.Unlock()
+		return // stopped meanwhile: no retry outlives that
+	}
 	notice := false
 	switch class {
+	case "busy":
+		if notice = r.busyTries >= roomBusyTries; notice {
+			r.busyTries = 0
+			break
+		}
+		o.wakeRunnerAtLocked(r, min(roomBusyRetry<<r.busyTries, roomBusyRetryMax))
+		r.busyTries++
+		r.pending = false
 	case "rate":
 		r.cooldown = time.Now().Add(roomRateLimitBackoff)
 		r.pending = false
+		o.wakeRunnerAtLocked(r, roomRateLimitBackoff)
 	case "operator":
 		r.cooldown = time.Now().Add(roomOperatorFixBackoff)
 		r.pending = false
@@ -1291,7 +1329,6 @@ func (o *Orchestrator) laneFailed(ctx context.Context, host RoomHost, r *roomRun
 	case "rate":
 		o.pacer.onRateLimited()
 		stdlog.Printf("[Room] %s in %s: rate limited, backing off %s (pacer %s): %s", bot.Slug, room.ThreadID, roomRateLimitBackoff, o.pacer.spacing(), firstLine(msg))
-		o.wakeRunnerAt(r, roomRateLimitBackoff)
 	case "operator":
 		stdlog.Printf("[Room] %s in %s: needs the owner: %s", bot.Slug, room.ThreadID, firstLine(msg))
 		if notice {
@@ -1301,22 +1338,38 @@ func (o *Orchestrator) laneFailed(ctx context.Context, host RoomHost, r *roomRun
 		}
 	default:
 		stdlog.Printf("[Room] %s in %s: turn failed: %s", bot.Slug, room.ThreadID, firstLine(msg))
+		if class == "busy" && notice {
+			host.PostRoomMessage(context.WithoutCancel(ctx), room.ThreadID,
+				fmt.Sprintf("%s can't reply: its earlier turn is still running. The next message here wakes it again.", bot.Name),
+				nil, map[string]any{"type": "message", "status": "error", "title": bot.Name, "botId": bot.ID}, "room-system")
+		}
 	}
 }
 
-func (o *Orchestrator) wakeRunnerAt(r *roomRunner, d time.Duration) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if r.retry != nil {
-		return
-	}
-	roomID, botID := r.room, r.botID
-	r.retry = time.AfterFunc(d, func() {
+// wakeRunnerAtLocked wakes r in d, unless a run or a stop comes first
+// (stopRetryLocked). o.mu is held.
+func (o *Orchestrator) wakeRunnerAtLocked(r *roomRunner, d time.Duration) {
+	var t *time.Timer
+	t = time.AfterFunc(d, func() {
 		o.mu.Lock()
-		r.retry = nil
+		due := r.retry == t
+		if due {
+			r.retry = nil
+		}
 		o.mu.Unlock()
-		o.wakeRunner(roomID, botID)
+		if due {
+			o.wakeRunner(r.room, r.botID)
+		}
 	})
+	r.retry = t
+}
+
+// stopRetryLocked drops r's retry. o.mu is held.
+func (r *roomRunner) stopRetryLocked() {
+	if r.retry != nil {
+		r.retry.Stop()
+		r.retry = nil
+	}
 }
 
 func firstLine(s string) string {

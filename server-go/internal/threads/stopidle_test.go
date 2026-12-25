@@ -1,6 +1,7 @@
 package threads
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 )
@@ -71,4 +72,22 @@ func TestG181StopIdle(t *testing.T) {
 	if nilSvc.StopIdle("th1") {
 		t.Fatal("nil service")
 	}
+}
+
+// With Node up a Node-less turn is still Go's alone (G236): Node holds
+// nothing to stop, so asking it left the turn running to its end.
+func TestStopIdleNodeLessTurnWithNodeUp(t *testing.T) {
+	h := newCtlHarness(t)
+	db := idleStopDB(t)
+	h.svc.ctl.DB = func() *sql.DB { return db }
+	runner := &nodeLessCtlRunner{ctlRunner: ctlRunner{log: h.log, live: map[string]bool{"u1": true}}, stopped: map[string]bool{}}
+	h.svc.ctl.Runner = runner
+	h.own(t)
+	if !h.svc.StopIdle("th1") {
+		t.Fatal("not served")
+	}
+	if h.gen.Busy("th1") {
+		t.Fatal("the thread is still busy")
+	}
+	h.log.waitFor(t, "release u1")
 }

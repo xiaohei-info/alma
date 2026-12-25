@@ -981,9 +981,13 @@ func (h *serverBotHost) IsGenerating(threadID string) bool {
 }
 
 func (h *serverBotHost) StopGeneration(threadID string) {
-	if h.s.Threads != nil {
-		h.s.Threads.StopIdle(threadID)
+	if h.s.Threads == nil || h.s.Threads.StopIdle(threadID) || h.s.nodeIdle() || h.s.Personal == nil {
+		return
 	}
+	// Node has a part in the turn (a plugin is on, an ACP model): its stop.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	h.s.Personal.Node.StopGeneration(ctx, threadID)
 }
 
 func (h *serverBotHost) StartBotTurn(ctx context.Context, opts bots.StartBotTurnOpts) error {

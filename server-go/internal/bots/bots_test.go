@@ -325,6 +325,8 @@ type fakeHost struct {
 	laneTexts map[string][]string // every user message a lane was given
 	turnFn    func(opts StartBotTurnOpts, stop <-chan struct{}) (text, errText string)
 	laneStopN int
+	stuck     bool // a lane's turn does not hear its stop
+	refused   int  // lane turns not started: the lane was busy
 	notified  []string
 
 	// Every broadcast, under its own lock: the orchestrator may broadcast
@@ -404,14 +406,21 @@ func (f *fakeHost) DeleteThread(_ context.Context, id string) {
 }
 func (f *fakeHost) ThreadModel(_ context.Context, _ string) string { return "p:m" }
 func (f *fakeHost) DefaultModel(_ context.Context) string          { return "p:m" }
-func (f *fakeHost) IsGenerating(_ string) bool {
+func (f *fakeHost) IsGenerating(threadID string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, lane := f.lanes[threadID]; lane {
+		return f.laneStops[threadID] != nil
+	}
 	return f.generating
 }
 func (f *fakeHost) StopGeneration(threadID string) {
 	f.mu.Lock()
 	stop, lane := f.laneStops[threadID]
+	if lane && f.stuck {
+		f.mu.Unlock()
+		return
+	}
 	if lane {
 		delete(f.laneStops, threadID)
 		close(stop)
@@ -432,6 +441,7 @@ func (f *fakeHost) StartBotTurn(_ context.Context, opts StartBotTurnOpts) error 
 	_, lane := f.lanes[opts.ThreadID]
 	if lane {
 		if _, busy := f.laneStops[opts.ThreadID]; busy {
+			f.refused++
 			f.mu.Unlock()
 			return fmt.Errorf("thread %s is busy", opts.ThreadID)
 		}
